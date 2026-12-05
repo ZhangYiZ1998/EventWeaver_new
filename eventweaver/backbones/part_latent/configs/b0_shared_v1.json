@@ -1,0 +1,46 @@
+{
+  "schema": "eventweaver.shared_generator.v1",
+  "backbone": {
+    "use_events": false,
+    "latent_dim": 32,
+    "num_parts": 6,
+    "width": 512,
+    "ff_size": 2048,
+    "num_layers": 8,
+    "num_heads": 8,
+    "text_dim": 768,
+    "cond_mask_prob": 0.1,
+    "num_frame_per_block": 3,
+    "max_latents": 97,
+    "n_tokens": 96,
+    "sampling_timesteps": 50,
+    "uncertainty_scale": 2.0,
+    "scheduling_matrix_type": "pyramid",
+    "chunk_size": 0,
+    "num_past_latents": 1,
+    "is_causal": false
+  },
+  "training_defaults": {
+    "batch_size": 128,
+    "lr": 0.0002,
+    "weight_decay": 0.01,
+    "betas": [0.9, 0.999],
+    "warmup_frac": 0.03,
+    "grad_clip": 1.0,
+    "ema_decay": 0.9999,
+    "latent_source": "mu",
+    "eval_fixed_noise_seed": 1234,
+    "max_steps": null
+  },
+  "units": {
+    "fullseq": {"dataset": "long_sequence", "text": "caption", "n_train": 52327, "n_val": 6146},
+    "event": {"dataset": "event", "text": "local_text", "include_train_mirror": true, "n_train": 87944, "n_val": 8319}
+  },
+  "initialization": "Separate from-scratch generator weights; matched seed initializes identical parameters",
+  "text_cache": "$EVENTWEAVER_DATA_ROOT/inputs/long_text_cache/token_embeddings",
+  "vae": "$EVENTWEAVER_CHECKPOINTS/generators/part_vae.pt",
+  "event_tokens": false,
+  "lora": false,
+  "teacher_loss": false,
+  "event_time_adaln": false
+}

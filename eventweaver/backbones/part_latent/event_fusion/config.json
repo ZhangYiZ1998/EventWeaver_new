@@ -1,0 +1,18 @@
+{
+  "schema": "eventweaver.d1.input_fusion.v1",
+  "event_dim": 768,
+  "fusion_hidden": 512,
+  "event_text": "frozen local_text, masked mean over existing DistilBERT token features",
+  "slots": "retained as normalized provenance; no new serialized-text cache in v1",
+  "time": "inclusive window intersected with Caption crop, converted to local half-open original frames",
+  "aggregation": "framewise simultaneous-event mean, then mean of four frames per VAE latent",
+  "part_space": "explicit judge_internal legacy hint mapping",
+  "unknown": "zero features, separate known/unknown/padding diagnostics",
+  "condition_origin": "Oracle/GT-derived Condition",
+  "insert": "once before first B0 ST Block, after motion projection and part embedding",
+  "global_caption": "original per-block Cross-Attention unchanged",
+  "initialization": "from scratch; no generator checkpoint warm start",
+  "lora": false,
+  "b1_joint_attention": false,
+  "teacher_loss": false
+}

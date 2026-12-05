@@ -1,0 +1,22 @@
+# Internal audit material: contains workspace paths, never published
+/_internal/
+# Python / build
+__pycache__/
+*.pyc
+*.egg-info/
+# Weights and large data are hosted externally (see docs/CHECKPOINTS.md)
+*.pt
+*.ckpt
+*.pth
+*.safetensors
+# Local outputs (anchored to repo root so they never shadow source dirs)
+/outputs/
+/runs/
+/checkpoints/*
+!/checkpoints/README.md
+/datasets/*
+!/datasets/README.md
+# Local tooling
+/.claude/
+# Checkouts of separately maintained dependencies (e.g. the semantic event parser)
+/third_party_src/

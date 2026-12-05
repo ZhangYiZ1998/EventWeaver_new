@@ -1,0 +1,8 @@
+eventweaver_motionlab.patch
+
+The lines this patch adds or changes are ours and are released under the MIT license of this repository (../../LICENSE).
+
+The patch applies to MotionLab (https://github.com/Diouo/MotionLab, commit 8b2f7b3), which declares no license. Its
+unchanged context lines are reproduced only as needed for the patch to apply; they remain the property of the MotionLab
+authors, and no license to them is granted here. scripts/fetch_motionlab.sh clones MotionLab from its authors'
+repository and applies this patch locally.

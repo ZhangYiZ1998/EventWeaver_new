@@ -1,0 +1,7 @@
+{
+ "files": {
+  "feat141_norm.npz": "55c6d0fe1844138c02dc52cbec24a3b353e4eb6b3b6211473d53a240f7403acd",
+  "part_vae.pt": "8c5f8ff064468ea6219280ca147228572e2bcf100cc4b3ac7579a6bdb8865d7e",
+  "part_latent_eventweaver.pt": "67a63545e81a245f8cc995d8a443c820389f7a51d6dfbe243d1ba13d8deee67c"
+ }
+}

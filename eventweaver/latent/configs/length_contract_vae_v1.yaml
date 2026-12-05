@@ -1,0 +1,131 @@
+# Length contract of the six-part VAE training: frame -> latent -> decoded -> trim
+# Frozen. The facts below were measured on the corpus the released VAE was trained on.
+# Changing this file changes the data contract.
+schema_version: "length-contract-v1"
+frozen: true
+
+# ---------------------------------------------------------------- facts (measured)
+facts:
+  fps: {value: 30, note: "all 707,122 sequences at 30 fps, no resampling needed"}
+  n_frames: {min: 30, p25: 61, median: 109, p75: 205, p95: 459, max: 600}
+  divisible_by_4: 0.3765       # only 37.65% of the sequences have a frame count divisible by 4
+  divisible_by_12: 0.3004
+  encode_length_rule:
+    measured: "latent = floor(T/4)"
+    evidence: "T=49,50,51 -> 12 latents; T=52 -> 13. Measured on the upstream CausalEncoder"
+  decode_length_rule:
+    measured: "decoded_frames = 4 * latent"
+    evidence: "T=30 -> 7 latents -> 28 decoded frames, the last 2 frames are lost"
+
+# ---------------------------------------------------------------- constants
+constants:
+  DOWNSAMPLE: 4               # two stride-2 levels of the VAE
+  BLOCK: 3                    # num_frame_per_block of the transport
+  FRAME_QUANTUM: 12           # = DOWNSAMPLE * BLOCK; padded lengths within a batch must be multiples of it
+  W_MAX: 192                  # crop limit per sample (frames)
+  W_MAX_rationale: >
+    192 frames = 48 latents, within the default max_length=49 of the upstream RoPE table,
+    so the upstream implementation is reused without rebuilding RoPE. With 4 discrete buckets, padding is 12.4%,
+    and compute is 30.5% lower than without bucketing (see batching.measured_comparison).
+    Relaxing it to 240/600 frames would require a larger max_length as well, otherwise rope_apply goes out of range.
+
+# ---------------------------------------------------------------- rules
+rule:
+  step_1_effective_length: |
+    n = true frame count of the sample
+    if n >= W_MAX:
+        train      -> random start, crop **exactly W_MAX frames**
+        val / test -> **deterministic** start 0, crop W_MAX frames
+        L = W_MAX
+    else:
+        L = floor(n / 4) * 4        # drop a tail shorter than 4 frames, at most 3 frames
+  step_2_convert: |
+    feat141(sample_id, start=crop_start, length=L)
+    **crop first, then convert; never convert first, then crop**.
+    y_floor is the cached whole-sequence value of the store, never recomputed from the crop window.
+  step_3_batch_pad: |
+    T_pad = ceil(max(L_i) / 12) * 12      # frames, multiple of 12
+    T'    = T_pad / 4                     # latents, automatically a multiple of 3
+    every sample is right-padded to T_pad; the padding takes part in no loss.
+  step_4_masks: |
+    valid_frames_i  = L_i                 # L_i is always a multiple of 4
+    valid_latents_i = L_i / 4             # exact division, **no partially valid latent exists**
+    the six part streams share the same L_i and T' (they come from one motion).
+  step_5_decode_trim: |
+    decoded = 4 * T' frames
+    each sample is trimmed back to L_i frames before any metric; frames beyond L_i are never scored.
+
+# ---------------------------------------------------------------- registered loss
+registered_loss:
+  what: "the floor rule drops the last frames (fewer than 4) of every sequence"
+  magnitude:
+    sequences_affected: 440861        # 62.35%
+    frames_lost: 880135               # 0.7826% of the 112,461,507 frames of the corpus
+    worst_case_per_sequence: 3
+  physical_check:                     # the check lands on an observable physical quantity
+    method: "Euclidean distance of root transl between start and end of the dropped segment, and its share of the trajectory arc length"
+    drop_1_frame: {median_disp_m: 0.0015, p95_disp_m: 0.0165, median_frac_of_path: 0.0039}
+    drop_2_frames: {median_disp_m: 0.0042, p95_disp_m: 0.0347, median_frac_of_path: 0.0085}
+    drop_3_frames: {median_disp_m: 0.0069, p95_disp_m: 0.0442, median_frac_of_path: 0.0133}
+    conclusion: "the median root displacement of the dropped tails is at the millimetre level, physically negligible"
+  why_not_the_lossless_alternative: >
+    Right-padding to a multiple of 12 with ceil would lose nothing, at 2.51% padding compute.
+    But padding by repeating the last frame would inject a "freeze" artefact into the tail of **62% of the sequences**,
+    and a generative model would learn "motions end in stillness" -- a **contamination of the content distribution**, worse than losing 0.78% of the frames.
+    Padding with 0 is worse still: an all-zero rot6d of the 141-D representation is not a valid rotation. Hence floor.
+  not_silent: >
+    What must not happen is a **silent** loss. This one is quantified, physically checked and registered,
+    and the checks assert "at most 3 frames dropped and L always a multiple of 4".
+
+# ---------------------------------------------------------------- batching
+batching:
+  strategy: discrete_length_buckets
+  batch_size: 64                      # fixed, independent of the bucket
+  T_PAD_GRID: [48, 96, 144, 192]      # frames; T_pad takes only these four values
+  assignment: "T_pad = min{ g in T_PAD_GRID : g >= L }"
+  drop_last: false                    # the last partial batch of each bucket is kept; at most 4 smaller batches per epoch
+
+  grid_properties:
+    all_multiples_of_12: true         # 48/96/144/192 -> latent 12/24/36/48
+    latent_grid: [12, 24, 36, 48]
+    all_latents_multiple_of_3: true   # safe transport reshape
+    peak_latent: 48                   # within the upstream RoPE table max_length=49
+
+  measured_distribution:              # 567,448 training sequences, B=64
+    - {T_pad: 48,  samples: 67771,  frac: 0.119, batches: 1058, mean_true_len: 36.0}
+    - {T_pad: 96,  samples: 199523, frac: 0.352, batches: 3117, mean_true_len: 73.0}
+    - {T_pad: 144, samples: 89659,  frac: 0.158, batches: 1400, mean_true_len: 119.8}
+    - {T_pad: 192, samples: 210495, frac: 0.371, batches: 3288, mean_true_len: 183.4}
+
+  rationale: >
+    `T_pad` is set by the **longest sample in the batch**, so "mixing the buckets in fixed proportions in every batch" is equivalent to always computing at 192
+    -- constant memory but zero saving (measured relative compute 1.000, the same as without bucketing).
+    Continuous bucketing (sorting within a pool) has relative compute 0.628 but produces 14 different tensor shapes,
+    so the PyTorch caching allocator has to reallocate repeatedly.
+    4 discrete buckets are the compromise: **relative compute 0.695 (30.5% saved), only 4 tensor shapes**,
+    memory falls on four known levels with the same peak as without bucketing (192), and the allocator can reuse blocks.
+
+  measured_comparison:                # fixed B=64, measured on the training set
+    random_or_fixed_ratio_per_batch: {mean_T_pad: 192.0, n_shapes: 1,  relative_compute: 1.000}
+    continuous_bucketing:             {mean_T_pad: 120.6, n_shapes: 14, relative_compute: 0.628}
+    discrete_grid_CHOSEN:             {mean_T_pad: 133.5, n_shapes: 4,  relative_compute: 0.695}
+
+  shuffle_requirement: >
+    samples within a bucket are reshuffled every epoch; the batch sequences of the four buckets are interleaved and shuffled as well,
+    never all 48-frame batches before the 192-frame ones (otherwise batch content would correlate with training progress).
+
+  safety_note: >
+    bucketing correlates sample lengths within a batch, and thereby content / domain.
+    It is **safe for the generators here** -- flow matching is a per-sample regression loss without in-batch negatives.
+    But it must **never be used for the evaluators**: they use InfoNCE, where the batch composition determines the negatives.
+    The two must not share a sampler.
+
+# ---------------------------------------------------------------- checks that must pass
+assertions:
+  - {id: L1, claim: "L is always a multiple of 4 (no partially valid latent)"}
+  - {id: L2, claim: "T_pad is always a multiple of 12 -> T' a multiple of 3 -> the transport reshape cannot fail"}
+  - {id: L3, claim: "L <= n (frames are never invented)"}
+  - {id: L4, claim: "n - L <= 3 when n < W_MAX"}
+  - {id: L5, claim: "L and T' are identical for the six part streams"}
+  - {id: L6, claim: "crop first, then convert: the first frame of any crop window has delta C = Rot6D(I) and v = 0"}
+  - {id: L7, claim: "val/test crops are deterministic (the same sample gives the same window twice)"}

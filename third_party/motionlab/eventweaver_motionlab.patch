@@ -1,0 +1,729 @@
+diff -ruN '--exclude=.git' base/rfmotion/models/architectures/rfmotion_denoiser_4path.py ours/rfmotion/models/architectures/rfmotion_denoiser_4path.py
+--- base/rfmotion/models/architectures/rfmotion_denoiser_4path.py	2026-11-22 12:03:42.876173251 +0100
++++ ours/rfmotion/models/architectures/rfmotion_denoiser_4path.py	2026-11-22 12:03:42.906174618 +0100
+@@ -1,3 +1,11 @@
++"""Four-path joint motion denoiser with optional verb-specific LoRA routing.
++
++The module combines target motion with up to five conditioning streams in an
++MMDiT-style joint-attention stack.  Its distinctive routing behavior is the
++separate source-motion, text, hint, style, and content paths; the attention
++implementation itself follows the operators imported from MotionLab/diffusers.
++"""
++
+ import rotary_embedding_torch
+ import math
+ 
+@@ -16,12 +24,30 @@
+ 
+ from rfmotion.models.operator.position_encoding import build_position_encoding
+ from rfmotion.models.operator.attention_processor import Attention
++from rfmotion.models.architectures.verb_lora import MotionVerbLoRABank, apply_lora_linear
+ from rfmotion.utils.temos_utils import lengths_to_mask, lengths_to_query_mask
+ from rfmotion.models.operator.time_embed import TimestepEmbedderMDM, TimestepEmbedder
+ from rfmotion.models.tools.tools import split_list
+ 
+ 
+ def compute_boolean_matrix(matrix1, matrix2):
++    """Convert two token-validity vectors into a safe pairwise attention mask.
++
++    Args:
++        matrix1: Tensor of shape ``[B, L]``. Nonzero entries mark valid query
++            tokens.
++        matrix2: Tensor of shape ``[B, S]`` on the same device. Nonzero entries
++            mark valid key tokens.
++
++    Returns:
++        Boolean tensor of shape ``[B, L, S]``. ``True`` permits attention and
++        ``False`` masks the query-key pair. The shared diagonal is forced to
++        ``True`` so a padded query does not receive an all-``-inf`` softmax row.
++
++    Note:
++        The diagonal safeguard is rectangular when ``L != S`` and covers only
++        the first ``min(L, S)`` positions.
++    """
+     matrix1 = matrix1.unsqueeze(2).to(torch.float)
+     matrix2 = matrix2.unsqueeze(1).to(torch.float)
+     attention_mask = torch.matmul(matrix1, matrix2).to(torch.bool)
+@@ -31,6 +57,37 @@
+     
+     return attention_mask
+ 
++def _apply_position_rope(attn, query, key, positions):
++    """Apply rotary embeddings at explicit, batch-specific motion positions.
++
++    Args:
++        attn: Attention module whose ``ROPE`` object supplies frequencies and
++            XPos scales.
++        query: Query tensor of shape ``[B, H, L, D_head]``.
++        key: Key tensor of shape ``[B, H, L, D_head]`` on the query device.
++        positions: Floating-point tensor of shape ``[B, L]`` containing token
++            positions in frames relative to the generated window. Values may
++            be negative for context frames before the window.
++
++    Returns:
++        A ``(query, key)`` tuple with the same shapes and dtypes as the inputs.
++        Frequencies are computed per batch item because global positions may
++        differ across examples.
++    """
++    from rotary_embedding_torch.rotary_embedding_torch import apply_rotary_emb as _rope_apply
++    B = query.shape[0]
++    freqs_list, scale_list = [], []
++    for b in range(B):
++        freqs_list.append(attn.ROPE.forward(positions[b]))        # [L, dim]
++        scale_list.append(attn.ROPE.get_scale(positions[b]))      # [L, dim]
++    rope_freqs = torch.stack(freqs_list, dim=0).unsqueeze(1)       # [B,1,L,dim]
++    rope_scale = torch.stack(scale_list, dim=0).unsqueeze(1).to(query.dtype)
++    orig_dtype = query.dtype
++    query = _rope_apply(rope_freqs, query.float(), scale=rope_scale,      seq_dim=-2).to(orig_dtype)
++    key   = _rope_apply(rope_freqs, key.float(),   scale=rope_scale ** -1, seq_dim=-2).to(orig_dtype)
++    return query, key
++
++
+ def _chunked_feed_forward(ff: nn.Module, hidden_states: torch.Tensor, chunk_dim: int, chunk_size: int):
+     # "feed_forward_chunk_size" can be used to save memory
+     if hidden_states.shape[chunk_dim] % chunk_size != 0:
+@@ -47,6 +104,30 @@
+ 
+ def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.0,
+         is_causal=False, scale=None, enable_gqa=False) -> torch.Tensor:
++    """Evaluate scaled dot-product attention with an explicit pairwise mask.
++
++    This local implementation is used to accept a per-head four-dimensional
++    mask while retaining optional grouped-query expansion. It is a general
++    attention utility, not a paper-specific attention algorithm.
++
++    Args:
++        query: Tensor of shape ``[B, H_q, L, D]``.
++        key: Tensor of shape ``[B, H_k, S, D]``.
++        value: Tensor of shape ``[B, H_k, S, D_v]``.
++        attn_mask: Optional boolean or additive tensor broadcastable to
++            ``[B, H_q, L, S]``. Boolean ``True`` permits attention and ``False``
++            is converted to ``-inf``; floating-point values are added as bias.
++        dropout_p: Probability applied to attention weights. Dropout is invoked
++            with training mode enabled, so callers must pass ``0.0`` at
++            inference time.
++        is_causal: Accepted for API compatibility; this implementation does not
++            construct a causal mask from it.
++        scale: Optional explicit query-key scale. Defaults to ``1 / sqrt(D)``.
++        enable_gqa: Whether to repeat key/value heads to match query heads.
++
++    Returns:
++        Tensor of shape ``[B, H_q, L, D_v]`` on the query device.
++    """
+     B, H, L, S = query.size(0), query.size(1), query.size(-2), key.size(-2)
+     scale_factor = 1 / math.sqrt(query.size(-1)) if scale is None else scale
+     attn_bias = torch.zeros(B, H, L, S, dtype=query.dtype, device=query.device)
+@@ -129,7 +210,13 @@
+ 
+ 
+ class JointAttnProcessor2_0:
+-    """Attention processor used typically in processing the SD3-like self-attention projections."""
++    """Route conditioning paths through joint SD3-style attention projections.
++
++    Each present condition is prepended in turn, producing the final joint
++    order ``[content | style | text | hint | source_motion | target_motion]``.
++    The output is split in the reverse order so each branch retains its input
++    sequence length. Verb LoRA adapters affect only target-motion Q/K/V.
++    """
+ 
+     def __init__(self):
+         if not hasattr(F, "scaled_dot_product_attention"):
+@@ -145,17 +232,52 @@
+         style: torch.FloatTensor = None,
+         content: torch.FloatTensor = None,
+         attention_mask: Optional[torch.FloatTensor] = None,
++        target_lora=None,
++        target_lora_scale: float = 1.0,
++        source_rope_positions: Optional[torch.Tensor] = None,
+         *args,
+         **kwargs,
+     ) -> torch.FloatTensor:
++        """Project, concatenate, attend, and recover all active token paths.
++
++        Args:
++            attn: Configured joint-attention module.
++            hidden_states: Target-motion tokens of shape ``[B, L_target, D]``.
++            source_motion: Optional context-motion tokens of shape
++                ``[B, L_source, D]``.
++            text: Optional text tokens of shape ``[B, L_text, D]``.
++            hint: Optional spatial-hint tokens of shape ``[B, L_hint, D]``.
++            style: Optional style tokens of shape ``[B, L_style, D]``.
++            content: Optional content tokens of shape ``[B, L_content, D]``.
++            attention_mask: Boolean or additive mask broadcastable to
++                ``[B, H, L_joint, L_joint]``. For boolean masks, ``True`` permits
++                attention and ``False`` blocks it. ``L_joint`` follows the class
++                concatenation order.
++            target_lora: Optional mapping containing target-motion ``q``, ``k``,
++                and ``v`` LoRA parameters. Conditions use their base projections.
++            target_lora_scale: Dimensionless multiplier for target LoRA updates.
++            source_rope_positions: Optional floating-point tensor of shape
++                ``[B, L_source]``. Entries are context frame positions relative
++                to the target window, aligning source and target ROPE coordinates.
++            *args: Extra positional arguments accepted by the processor protocol.
++            **kwargs: Extra keyword arguments accepted by the processor protocol.
++
++        Returns:
++            Tuple ``(target, source, hint, text, style, content)``. Each present
++            tensor has shape ``[B, L_path, D]``; absent condition paths remain
++            ``None``.
++        """
+         batch_size = hidden_states.shape[0]
+         inner_dim = int(hidden_states.shape[-1])
+         head_dim = int(inner_dim // attn.heads)
+ 
+         # `sample` projections.
+-        query = attn.to_q(hidden_states)
+-        key = attn.to_k(hidden_states)
+-        value = attn.to_v(hidden_states)
++        target_q_lora = target_lora["q"] if target_lora is not None and "q" in target_lora else None
++        target_k_lora = target_lora["k"] if target_lora is not None and "k" in target_lora else None
++        target_v_lora = target_lora["v"] if target_lora is not None and "v" in target_lora else None
++        query = apply_lora_linear(hidden_states, attn.to_q, target_q_lora, target_lora_scale)
++        key = apply_lora_linear(hidden_states, attn.to_k, target_k_lora, target_lora_scale)
++        value = apply_lora_linear(hidden_states, attn.to_v, target_v_lora, target_lora_scale)
+ 
+         query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+         key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+@@ -181,7 +303,12 @@
+                 source_motion_query_proj = attn.norm_source_q(source_motion_query_proj)
+             if attn.norm_source_k is not None:
+                 source_motion_key_proj = attn.norm_source_k(source_motion_key_proj)
+-            source_motion_query_proj, source_motion_key_proj = attn.ROPE.rotate_queries_and_keys(source_motion_query_proj, source_motion_key_proj)
++            if source_rope_positions is not None:
++                source_motion_query_proj, source_motion_key_proj = _apply_position_rope(
++                    attn, source_motion_query_proj, source_motion_key_proj, source_rope_positions
++                )
++            else:
++                source_motion_query_proj, source_motion_key_proj = attn.ROPE.rotate_queries_and_keys(source_motion_query_proj, source_motion_key_proj)
+ 
+             query = torch.cat([source_motion_query_proj, query], dim=2)
+             key = torch.cat([source_motion_key_proj, key,], dim=2)
+@@ -307,17 +434,21 @@
+         return hidden_states, source_motion, hint, text, style, content
+ 
+ class JointTransformerBlock(nn.Module):
+-    r"""
+-    A Transformer block following the MMDiT architecture, introduced in Stable Diffusion 3.
++    """MMDiT-style block for target/source motion and four feature conditions.
+ 
+-    Reference: https://arxiv.org/abs/2403.03206
+-
+-    Parameters:
+-        dim (`int`): The number of channels in the input and output.
+-        num_attention_heads (`int`): The number of heads to use for multi-head attention.
+-        attention_head_dim (`int`): The number of channels in each head.
+-        context_pre_only (`bool`): Boolean to determine if we should add some blocks associated with the
+-            processing of `context` conditions.
++    Args:
++        dim: Input and output token width.
++        num_attention_heads: Number of attention heads.
++        attention_head_dim: Width of each attention head.
++        context_pre_only: If ``True``, normalize conditions for attention but do
++            not apply condition output projections or feed-forward updates. This
++            is used by the final block.
++        qk_norm: Optional query/key normalization mode forwarded to ``Attention``.
++        activation_fn: Feed-forward activation name.
++
++    Note:
++        The block follows the imported MMDiT/diffusers operator structure. Its
++        repository-specific role is routing the distinct conditioning paths.
+     """
+ 
+     def __init__(
+@@ -410,8 +541,41 @@
+         hint: torch.FloatTensor=None, hint_mask: torch.BoolTensor=None,
+         style: torch.FloatTensor=None, style_mask: torch.BoolTensor=None,
+         content: torch.FloatTensor=None, content_mask: torch.BoolTensor=None,
+-        source_motion: torch.FloatTensor=None, source_motion_mask: torch.BoolTensor=None, 
++        source_motion: torch.FloatTensor=None, source_motion_mask: torch.BoolTensor=None,
++        target_lora=None, target_lora_scale: float = 1.0,
++        source_rope_positions: Optional[torch.Tensor] = None,
+     ):
++        """Update target motion and every present conditioning path.
++
++        Args:
++            time: Adaptive-normalization embedding of shape ``[B, D]``.
++            hidden_states: Target-motion tokens of shape ``[B, L_target, D]``.
++            target_mask: Boolean validity mask of shape ``[B, L_target]``;
++                ``True`` denotes a valid token.
++            text: Optional text tokens ``[B, L_text, D]``.
++            text_mask: Optional text-validity mask ``[B, L_text]``.
++            hint: Optional hint tokens ``[B, L_hint, D]``.
++            hint_mask: Optional hint-validity mask ``[B, L_hint]``.
++            style: Optional style tokens ``[B, L_style, D]``.
++            style_mask: Optional style-validity mask ``[B, L_style]``.
++            content: Optional content tokens ``[B, L_content, D]``.
++            content_mask: Optional content-validity mask ``[B, L_content]``.
++            source_motion: Optional context-motion tokens ``[B, L_source, D]``.
++            source_motion_mask: Optional source-validity mask ``[B, L_source]``.
++            target_lora: Optional target-motion Q/K/V LoRA mapping for this layer.
++            target_lora_scale: Dimensionless target LoRA multiplier.
++            source_rope_positions: Optional frame-position tensor
++                ``[B, L_source]`` relative to the target window.
++
++        Returns:
++            Tuple ``(target, source, hint, text, style, content)`` with each
++            present path shaped ``[B, L_path, D]``.
++
++        Note:
++            Validity masks are prepended in the same order as token paths and
++            expanded to ``[B, H, L_joint, L_joint]``. A boolean ``True`` permits
++            attention; the diagonal is permitted even for padding positions.
++        """
+         norm_hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.norm1(hidden_states, emb=time)
+         if self.context_pre_only:
+             if text is not None:
+@@ -477,7 +641,10 @@
+                                                                       hint=norm_hint,
+                                                                       style=norm_style,
+                                                                       content=norm_content,
+-                                                                      attention_mask=attention_mask)
++                                                                      attention_mask=attention_mask,
++                                                                      target_lora=target_lora,
++                                                                      target_lora_scale=target_lora_scale,
++                                                                      source_rope_positions=source_rope_positions)
+ 
+         # Process attention outputs for the `hidden_states`.
+         attn_output = gate_msa.unsqueeze(1) * attn_output
+@@ -568,6 +735,22 @@
+ 
+ 
+ class RFMotionDenoiser(nn.Module):
++    """Denoise target motion through four-path conditional joint attention.
++
++    Text, source motion, spatial hints, style, and content are embedded as
++    separate paths. Despite the historical ``4path`` module name, all five
++    optional condition tensors can be present; the name refers to the model
++    variant rather than a promise about the number of function arguments.
++
++    Args:
++        ablation: Configuration object with a boolean ``VAE`` attribute.
++        nfeats: Motion feature width used outside VAE latent mode.
++        token_dim: Transformer token width.
++        num_layers: Number of joint transformer blocks.
++        num_heads: Number of attention heads.
++        text_encoded_dim: Input width of text encoder features.
++        **kwargs: Reserved configuration values accepted for compatibility.
++    """
+ 
+     def __init__(self,
+                  ablation,
+@@ -618,16 +801,116 @@
+             ]
+         )
+         self.norm_out = AdaLayerNormContinuous(self.token_dim, self.token_dim, elementwise_affine=False, eps=1e-6)
++        # Event-level prefix/inbetween role embeddings (zero-init → no-op for the
++        # base text model until used). Motion: 0=window(mt/generate), 1=context(source).
++        # Text segments: 0=window, 1=context-before, 2=context-after.
++        self.motion_role_embed = nn.Embedding(2, self.token_dim)
++        self.text_role_embed = nn.Embedding(3, self.token_dim)
++        nn.init.zeros_(self.motion_role_embed.weight)
++        nn.init.zeros_(self.text_role_embed.weight)
++        self.verb_lora_bank = None
++        self.active_verb = None
++        self.verb_lora_scale = 1.0
++
++    def build_verb_lora_bank(self, verbs, rank: int, init_scale: float = 0.02, scale: float = 1.0):
++        """Create the verb-indexed LoRA bank used by target-motion projections.
++
++        Args:
++            verbs: Iterable of verb identifiers accepted by ``MotionVerbLoRABank``.
++            rank: LoRA factorization rank.
++            init_scale: Initialization scale for adapter parameters.
++            scale: Dimensionless runtime multiplier applied to LoRA updates.
++
++        Returns:
++            The newly attached ``MotionVerbLoRABank`` instance.
++        """
++        self.verb_lora_bank = MotionVerbLoRABank(
++            verbs=verbs,
++            n_layers=self.num_layers,
++            d_model=self.token_dim,
++            r=rank,
++            init_scale=init_scale,
++        )
++        self.verb_lora_scale = float(scale)
++        return self.verb_lora_bank
++
++    def set_active_verb(self, verb: str | None):
++        self.active_verb = None if verb is None else str(verb).strip()
++
++    def get_target_lora_for_layer(self, layer_idx: int, verb_labels=None):
++        """Resolve single- or batched-verb target LoRA parameters for a layer.
++
++        Args:
++            layer_idx: Zero-based transformer layer index.
++            verb_labels: Optional batch-length sequence of verb labels. If
++                omitted, the adapter selected by ``active_verb`` is returned.
++
++        Returns:
++            A layer-specific Q/K/V LoRA mapping, or ``None`` when no bank or no
++            matching active adapter is available.
++        """
++        if self.verb_lora_bank is None:
++            return None
++        if verb_labels is not None:
++            return self.verb_lora_bank.get_batched_lora_per_layer(verb_labels, layer_idx)
++        return self.verb_lora_bank.get_lora_per_layer(self.active_verb, layer_idx)
+ 
+ 
+     def forward(self, instructions, timestep, 
+                 hidden_states, target_lengths, target_lengths_z,
+                 source_motion=None, source_lengths=None,  source_lengths_z=None, source_mask=None,
++                source_rope_positions=None,
+                 text=None, text_lengths=None,
+                 hint=None, hint_lengths=None,
+                 content=None, content_lengths=None,
+-                style=None, style_lengths=None, **kwargs): 
++                style=None, style_lengths=None, verb_labels=None, **kwargs):
++        """Predict the denoising target for a batch of motion tokens.
+ 
++        Args:
++            instructions: Optional pooled text embedding ``[B, D_text]`` used
++                jointly with ``timestep`` for adaptive normalization.
++            timestep: Scalar or tensor ``[B]`` of dimensionless diffusion steps.
++            hidden_states: Noisy motion tensor ``[B, L_target, F]`` or VAE latent
++                tensor ``[B, L_target, token_dim]`` on the model device.
++            target_lengths: Integer valid motion lengths ``[B]`` in frames.
++            target_lengths_z: Integer valid latent lengths ``[B]``; used when
++                ``ablation.VAE`` is true.
++            source_motion: Optional context motion ``[B, L_source, F]`` or latent
++                tokens in VAE mode.
++            source_lengths: Optional source lengths ``[B]`` in frames.
++            source_lengths_z: Optional source latent lengths ``[B]``.
++            source_mask: Optional boolean mask ``[B, L_source]`` overriding the
++                source length-derived mask; ``True`` marks valid tokens.
++            source_rope_positions: Optional floating-point frame positions
++                ``[B, L_source]`` relative to the target window.
++            text: Optional one- or two-item text-encoder sequence. The last item
++                used is a token tensor ``[B, L_text, D_text]``.
++            text_lengths: Integer valid text-token lengths ``[B]``.
++            hint: Optional joint-position hint tensor ``[B, L_hint, 66]``.
++            hint_lengths: Boolean hint-validity mask ``[B, L_hint]``.
++            content: Optional content tensor ``[B, L_content, 256]``.
++            content_lengths: Integer content-token lengths ``[B]``.
++            style: Optional style tensor accepted by the 512-to-token projection,
++                conventionally ``[B, 1, 512]``.
++            style_lengths: Integer style-token lengths ``[B]``.
++            verb_labels: Optional batch-length sequence of labels selecting a
++                target-motion LoRA adapter independently for each example.
++            **kwargs: Reserved call arguments accepted for compatibility.
++
++        Returns:
++            One-element tuple containing the prediction tensor with the same
++            batch and target sequence dimensions as ``hidden_states``. Its final
++            width is ``F`` outside VAE mode and ``token_dim`` in VAE mode.
++
++        Raises:
++            ValueError: If ``verb_labels`` is provided but its length differs
++                from the batch size.
++
++        Note:
++            Source and target role embeddings are zero-initialized. Source tokens
++            use role 1 and target-window tokens use role 0, allowing prefix and
++            in-between fine-tuning without changing the initial base behavior.
++        """
+ 
+         # input embedding: time
+         if len(timestep.shape) == 0:
+@@ -659,6 +942,10 @@
+         # input embedding: source_motion
+         if source_motion is not None:
+             source_motion = self.source_motion_embed(source_motion)
++            # context role marker (zero-init → no-op until trained)
++            source_motion = source_motion + self.motion_role_embed(
++                torch.tensor(1, device=source_motion.device)
++            )
+             if source_mask is not None:
+                 source_motion_mask = source_mask
+             else:
+@@ -686,59 +973,31 @@
+ 
+         # input embedding: hidden_states
+         hidden_states = self.noisy_motion_embed(hidden_states)
++        if source_motion is not None:
++            # window/generate role marker (only in prefix/inbetween mode)
++            hidden_states = hidden_states + self.motion_role_embed(
++                torch.tensor(0, device=hidden_states.device)
++            )
+         if not self.is_vae:
+             target_mask = lengths_to_mask(target_lengths, hidden_states.device, max_len=hidden_states.size(1))
+         else:
+             target_mask = lengths_to_mask(target_lengths_z, hidden_states.device, max_len=hidden_states.size(1))
+ 
++        if verb_labels is not None and len(verb_labels) != hidden_states.shape[0]:
++            raise ValueError(
++                f"verb_labels length {len(verb_labels)} does not match batch size {hidden_states.shape[0]}"
++            )
++
+         for i, block in enumerate(self.transformer_blocks):
+-            # if hidden_states is not None:
+-            #     print("target",hidden_states.size(), target_mask.size())
+-            # if text is not None:
+-            #     print("text",text.size(), text_mask.size())
+-            # if style is not None:
+-            #     print("style",style.size(), style_mask.size())
+-            # if hint is not None:
+-            #     print("hint",hint.size(), hint_mask.size())
+-            # if content is not None:
+-            #     print("content",content.size(), content_mask.size())
+-            # if source_motion is not None:
+-            #     print("source_motion",source_motion.size(), source_motion_mask.size())
+-
+-            
+-            # if i>8:
+-            #     hidden_states, _, _, _, _ = block(time=temb, hidden_states=hidden_states, target_mask=target_mask,)
+-            # else:
+-            
++            target_lora = self.get_target_lora_for_layer(i, verb_labels=verb_labels)
+             hidden_states, source_motion, hint, text, style, content, = block(time=temb, hidden_states=hidden_states, target_mask=target_mask, 
+                                                                             text=text, text_mask=text_mask,
+                                                                             hint=hint, hint_mask=hint_mask,
+                                                                             content=content, content_mask=content_mask,
+                                                                             style=style, style_mask=style_mask,
+-                                                                            source_motion=source_motion, source_motion_mask=source_motion_mask,)
+-
+-        # # input into U-Net backbone
+-        # hidden_states_list = []
+-        # for index_block, block in enumerate(self.transformer_blocks):
+-        #     if index_block in self.pre_index_list:
+-        #         hidden_states, source_motion, hint, text, = block(time=temb, hidden_states=hidden_states, target_mask=target_mask, 
+-        #                                                                     text=text, text_mask=text_mask,
+-        #                                                                     hint=hint, hint_mask=hint_mask,
+-        #                                                                     source_motion=source_motion, source_motion_mask=source_motion_mask,)
+-        #         hidden_states_list.append(hidden_states)
+-        #     elif index_block == self.mid_index_list:
+-        #         hidden_states, source_motion, hint, text, = block(time=temb, hidden_states=hidden_states, target_mask=target_mask, 
+-        #                                                                     text=text, text_mask=text_mask,
+-        #                                                                     hint=hint, hint_mask=hint_mask,
+-        #                                                                     source_motion=source_motion, source_motion_mask=source_motion_mask,)
+-        #     elif index_block in self.post_index_list:
+-        #         hidden_states = torch.cat((hidden_states, hidden_states_list.pop()),-1) 
+-        #         hidden_states = self.skip_connect_norm[index_block-math.ceil(self.num_layers/2)](hidden_states)
+-        #         hidden_states = self.skip_connect_proj[index_block-math.ceil(self.num_layers/2)](hidden_states)
+-        #         hidden_states, source_motion, hint, text, = block(time=temb, hidden_states=hidden_states, target_mask=target_mask, 
+-        #                                                                     text=text, text_mask=text_mask,
+-        #                                                                     hint=hint, hint_mask=hint_mask,
+-        #                                                                     source_motion=source_motion, source_motion_mask=source_motion_mask,)
++                                                                            source_motion=source_motion, source_motion_mask=source_motion_mask,
++                                                                            target_lora=target_lora, target_lora_scale=self.verb_lora_scale,
++                                                                            source_rope_positions=source_rope_positions)
+ 
+         hidden_states = self.norm_out(hidden_states, temb)
+         hidden_states = self.proj_out(hidden_states)
+diff -ruN '--exclude=.git' base/rfmotion/models/architectures/verb_lora.py ours/rfmotion/models/architectures/verb_lora.py
+--- base/rfmotion/models/architectures/verb_lora.py	1970-01-01 01:00:00.000000000 +0100
++++ ours/rfmotion/models/architectures/verb_lora.py	2026-11-22 12:03:42.907174664 +0100
+@@ -0,0 +1,211 @@
++from __future__ import annotations
++
++from typing import Iterable
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++
++class AB(nn.Module):
++    def __init__(self, r: int, d_in: int, d_out: int, init_scale: float = 0.02):
++        super().__init__()
++        self.A = nn.Parameter(torch.zeros(r, d_in))
++        self.B = nn.Parameter(torch.zeros(d_out, r))
++        if init_scale > 0:
++            nn.init.normal_(self.A, std=init_scale)
++        nn.init.zeros_(self.B)
++
++
++def _normalize_unique_verbs(verbs: Iterable[str]):
++    normalized_verbs = []
++    for verb in verbs:
++        verb_str = str(verb).strip()
++        if verb_str and verb_str not in normalized_verbs:
++            normalized_verbs.append(verb_str)
++    return normalized_verbs
++
++
++class MotionVerbLoRAModule(nn.Module):
++    def __init__(self, act: str, n_layers: int, d_model: int, r: int, init_scale: float = 0.02):
++        super().__init__()
++        self.act = str(act)
++        self.n_layers = int(n_layers)
++        self.d_model = int(d_model)
++        self.r = int(r)
++        self.layer_params = nn.ModuleList(
++            [
++                nn.ModuleDict(
++                    {
++                        "q": AB(r=r, d_in=d_model, d_out=d_model, init_scale=init_scale),
++                        "k": AB(r=r, d_in=d_model, d_out=d_model, init_scale=init_scale),
++                        "v": AB(r=r, d_in=d_model, d_out=d_model, init_scale=init_scale),
++                    }
++                )
++                for _ in range(n_layers)
++            ]
++        )
++
++    def get_lora_per_layer(self, layer_idx: int):
++        return self.layer_params[layer_idx]
++
++
++class MotionVerbLoRABank(nn.Module):
++    def __init__(self, verbs: Iterable[str], n_layers: int, d_model: int, r: int, init_scale: float = 0.02):
++        super().__init__()
++        self.n_layers = int(n_layers)
++        self.d_model = int(d_model)
++        self.r = int(r)
++        self.moduleDic = nn.ModuleDict()
++        self.ensure_verbs(verbs, init_scale=init_scale)
++
++    def ensure_verbs(self, verbs: Iterable[str], init_scale: float = 0.02):
++        added_verbs = []
++        for verb in _normalize_unique_verbs(verbs):
++            if verb in self.moduleDic:
++                continue
++            self.moduleDic[verb] = MotionVerbLoRAModule(
++                act=verb,
++                n_layers=self.n_layers,
++                d_model=self.d_model,
++                r=self.r,
++                init_scale=init_scale,
++            )
++            added_verbs.append(verb)
++        if not self.moduleDic:
++            raise ValueError("MotionVerbLoRABank requires at least one verb.")
++        return added_verbs
++
++    def get_lora_per_layer(self, verb: str | None, layer_idx: int):
++        if verb is None:
++            return None
++        verb_key = str(verb).strip()
++        if not verb_key or verb_key not in self.moduleDic:
++            return None
++        return self.moduleDic[verb_key].get_lora_per_layer(layer_idx)
++
++    def get_batched_lora_per_layer(self, verbs: Iterable[str], layer_idx: int):
++        layer_modules = []
++        for verb in verbs:
++            verb_key = str(verb).strip()
++            if not verb_key:
++                raise ValueError("Batched verb LoRA routing requires non-empty verb labels.")
++            if verb_key not in self.moduleDic:
++                raise KeyError(f"Verb '{verb_key}' is missing from the LoRA bank.")
++            layer_modules.append(self.moduleDic[verb_key].get_lora_per_layer(layer_idx))
++
++        if not layer_modules:
++            return None
++
++        return {
++            proj_name: {
++                "A": torch.stack([layer_module[proj_name].A for layer_module in layer_modules], dim=0),
++                "B": torch.stack([layer_module[proj_name].B for layer_module in layer_modules], dim=0),
++            }
++            for proj_name in ["q", "k", "v"]
++        }
++
++    def get_batched_lora_per_layer_nullable(self, verbs: Iterable[str | None], layer_idx: int):
++        """
++        Like get_batched_lora_per_layer but allows None / empty-string entries.
++        Batch elements with no verb get zero-delta LoRA weights so their gradients
++        do not affect any LoRA module.  Returns None if ALL entries are null.
++        """
++        verbs_list = list(verbs)
++        layer_modules = []
++        has_any = False
++
++        for verb in verbs_list:
++            verb_key = "" if verb is None else str(verb).strip()
++            if verb_key and verb_key in self.moduleDic:
++                layer_modules.append(self.moduleDic[verb_key].get_lora_per_layer(layer_idx))
++                has_any = True
++            else:
++                layer_modules.append(None)
++
++        if not has_any:
++            return None
++
++        ref_module = next(m for m in layer_modules if m is not None)
++        r = ref_module["q"].A.shape[0]
++        d_in = ref_module["q"].A.shape[1]
++        d_out = ref_module["q"].B.shape[0]
++        ref_device = ref_module["q"].A.device
++        ref_dtype = ref_module["q"].A.dtype
++
++        result = {}
++        for proj_name in ["q", "k", "v"]:
++            A_tensors, B_tensors = [], []
++            for m in layer_modules:
++                if m is not None:
++                    A_tensors.append(m[proj_name].A)
++                    B_tensors.append(m[proj_name].B)
++                else:
++                    A_tensors.append(torch.zeros(r, d_in, device=ref_device, dtype=ref_dtype))
++                    B_tensors.append(torch.zeros(d_out, r, device=ref_device, dtype=ref_dtype))
++            result[proj_name] = {
++                "A": torch.stack(A_tensors, dim=0),
++                "B": torch.stack(B_tensors, dim=0),
++            }
++        return result
++
++
++def apply_lora_linear(hidden_states: torch.Tensor, linear: nn.Linear, lora_module: AB | None, scale: float = 1.0):
++    base = linear(hidden_states)
++    if lora_module is None or scale == 0.0:
++        return base
++    if isinstance(lora_module, dict):
++        if "A" not in lora_module or "B" not in lora_module:
++            raise KeyError("Batched LoRA modules must provide 'A' and 'B' tensors.")
++        lora_a = lora_module["A"]
++        lora_b = lora_module["B"]
++        if lora_a.dim() != 3 or lora_b.dim() != 3:
++            raise ValueError("Batched LoRA tensors must have shape [B, R, D] and [B, D, R].")
++        if lora_a.shape[0] != hidden_states.shape[0] or lora_b.shape[0] != hidden_states.shape[0]:
++            raise ValueError(
++                f"Batched LoRA tensors expect batch size {hidden_states.shape[0]}, got A={tuple(lora_a.shape)} B={tuple(lora_b.shape)}"
++            )
++        lora_hidden = torch.einsum("btd,brd->btr", hidden_states.to(dtype=lora_a.dtype), lora_a)
++        lora_delta = torch.einsum("btr,bdr->btd", lora_hidden, lora_b).to(dtype=base.dtype)
++        return base + (float(scale) * lora_delta)
++    lora_hidden = F.linear(hidden_states.to(dtype=lora_module.A.dtype), lora_module.A)
++    lora_delta = F.linear(lora_hidden, lora_module.B).to(dtype=base.dtype)
++    return base + (float(scale) * lora_delta)
++
++
++def apply_multievent_lora_linear(
++    hidden_states: torch.Tensor,
++    linear: nn.Linear,
++    segment_loras: list,
++    proj_key: str,
++    scale: float = 1.0,
++) -> torch.Tensor:
++    """
++    Apply per-segment LoRA to a concatenated multi-event motion tensor.
++
++    hidden_states: [B, M_total, D_in] — concatenated motion tokens for all events.
++    segment_loras: list of (seg_start, seg_end, event_lora_or_None), one per event.
++        event_lora format: {"q": {"A":[B,R,D],"B":[B,D,R]}, "k":..., "v":...}
++        A None entry means no LoRA for that event.
++    proj_key: "q", "k", or "v".
++    scale: LoRA scale factor.
++
++    Returns [B, M_total, D_out].  Events without LoRA pass through the base linear.
++    """
++    base = linear(hidden_states)
++    if scale == 0.0 or not segment_loras:
++        return base
++
++    delta = torch.zeros_like(base)
++    for (seg_start, seg_end, event_lora) in segment_loras:
++        if event_lora is None or proj_key not in event_lora:
++            continue
++        proj_lora = event_lora[proj_key]
++        h_seg = hidden_states[:, seg_start:seg_end, :]
++        lora_a = proj_lora["A"]
++        lora_b = proj_lora["B"]
++        lora_h = torch.einsum("btd,brd->btr", h_seg.to(dtype=lora_a.dtype), lora_a)
++        seg_delta = torch.einsum("btr,bdr->btd", lora_h, lora_b).to(dtype=base.dtype)
++        delta[:, seg_start:seg_end, :] = delta[:, seg_start:seg_end, :] + seg_delta
++
++    return base + scale * delta
+\ No newline at end of file

@@ -1,0 +1,19 @@
+{
+  "schema": "eventweaver.d1.motionlab_event_fusion.v1",
+  "decision": "Event input fusion of the part-latent +EventWeaver model attached unchanged to MotionLab (as to CMDM), one model trained and compared with its caption-only baseline: six 768-D part blocks concatenated part-major, parts without an event are 0, no annotation flag; the caption-only reference is the trained MotionLab best_ema@84k (not retrained); comparison = paired CI of (X+EventWeaver - X); event encoding unchanged; events compiled per frame (same rule, no 4-frame averaging)",
+  "base_component": "generator/motionlab",
+  "event_component": "eventweaver/fusion (conditions.py and the adapt_event of data.py only; no import of the part-latent runtime)",
+  "event_dim": 768,
+  "fusion_hidden": 512,
+  "event_text": "as in the part-latent model: mean of the frozen DistilBERT token embeddings of local_text (same text cache; the text_cond.py of both runtimes has the same sha256)",
+  "time": "per frame; several events on the same part and frame are averaged; no 4-frame averaging (MotionLab has no VAE and no temporal compression)",
+  "part_layout": "part-major, dimension-minor concatenation [rot|spin|lhand|rhand|lleg|rleg] x 768 = 4608",
+  "unknown": "parts / frames without an event are 0; no annotation flag is input",
+  "insert": "replaces the original noisy_motion_embed: MLP(cat(Linear141->512(x), event4608)) -> 512, fused once before the first joint attention block, no residual",
+  "initialization": "original MotionLab construction and initialisation unchanged; fusion MLP xavier_uniform + zero bias (as in the part-latent model); trained from scratch",
+  "cfg_drop": "caption and events share one per-sample draw (the original _text torch.rand) and are dropped together; the unconditional generation branch zeroes both with force_mask",
+  "condition_origin": "Oracle/GT-derived Condition",
+  "training": "identical, field by field, to training_defaults of the MotionLab baseline configuration (read from that file, not repeated here)",
+  "lora": false,
+  "teacher_loss": false
+}

@@ -1,0 +1,55 @@
+{
+  "schema": "eventweaver.motionlab_framewise.v2",
+  "backbone": {
+    "width": 512,
+    "num_layers": 9,
+    "num_heads": 8,
+    "text_dim": 768,
+    "cond_mask_prob": 0.1,
+    "sampling_timesteps": 50,
+    "time_scale": 1000.0,
+    "rope_cache": false,
+    "motion_dim": 141
+  },
+  "training_defaults": {
+    "batch_size": 128,
+    "lr": 0.0002,
+    "weight_decay": 0.01,
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "warmup_frac": 0.03,
+    "grad_clip": 1.0,
+    "ema_decay": 0.9999,
+    "eval_fixed_noise_seed": 1234,
+    "max_steps": null,
+    "micro_batch_size": 32
+  },
+  "units": {
+    "fullseq": {
+      "dataset": "long_sequence",
+      "text": "caption",
+      "n_train": 52327,
+      "n_val": 6146
+    },
+    "event": {
+      "dataset": "event",
+      "text": "local_text",
+      "include_train_mirror": true,
+      "n_train": 87944,
+      "n_val": 8319
+    }
+  },
+  "initialization": "Separate from-scratch generator weights; matched seed initializes identical parameters",
+  "text_cache": "$EVENTWEAVER_DATA_ROOT/inputs/long_text_cache/token_embeddings",
+  "vae": null,
+  "event_tokens": false,
+  "lora": false,
+  "teacher_loss": false,
+  "architecture": "Release MotionLab RFMotionDenoiser 4path; pure text + target paths; original core unmodified",
+  "time_condition": "one uniform flow time per sequence; preserve native global-time joint-attention structure",
+  "motion_tokenization": "one whole-body 141D vector per original frame; no VAE, no part groups",
+  "use_vae": false,
+  "temporal_downsample": 1
+}

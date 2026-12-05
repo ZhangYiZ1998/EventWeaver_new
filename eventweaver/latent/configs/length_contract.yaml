@@ -1,0 +1,194 @@
+# Length contract of the part-latent generators: frame -> latent -> decoded -> trim
+# Frozen (v2). The facts below were measured on the corpus of the six-part VAE.
+# Changing this file changes the data contract.
+schema_version: "length-contract-v2"
+frozen: true
+
+# ---------------------------------------------------------------- change log
+changelog:
+  - version: "length-contract-v2"
+    date: "2026-09-06"
+    decision: "W_MAX 192 -> 384 (T' 48 -> 96), T_PAD_GRID 4 buckets -> 6 buckets"
+    why: >
+      W_MAX=192 of v1 truncated **25.88% of the frames** and **25.95% of the samples**. The real problem was not lost frames
+      but a **text-motion mismatch**: the training window is a random 192-frame crop of a long clip, while the caption describes
+      the **whole clip**. For a quarter of the samples the model saw motion covering only part of the caption
+      ('gestures while standing, **then sits down at a table**' cropped to the first half).
+      384 frames reduce mismatched samples to 9.32% and truncated frames to 5.70%.
+    verified_before_change:
+      - id: "the VAE structure has no length limit"
+        evidence: "encoder and decoder are purely causal convolutions (CausalEncoder/CausalDecoder in six_part_vae.py),
+                   without attention or position embeddings."
+      - id: "measured: no growing degradation when the VAE extrapolates in length"
+        evidence: "the same frames encoded as part of a long sequence are 13.8% worse than encoded alone
+                   (5.907 -> 6.721 mm), but **this does not grow with depth**
+                   (context 192 -> 1.1378, context 384 -> 1.1362). It is a fixed penalty for 'not at the start of a sequence'
+                   (training windows always start at delta C = I, v = 0), saturating immediately, not a failure to extrapolate.
+                   The 0.8 mm increment is far below the val p99 of 12.6 mm."
+        caveat: "the head column of the length-extrapolation measurement is identical for every L
+                 (6.072 mm); that is **a necessary consequence of causal convolution** (the latent of frame t depends only on frames <= t),
+                 **not** evidence of good extrapolation, so that measurement guards against regressions only
+                 and **must not be cited as a conclusion**."
+      - id: "relaxing the DiT length does not mismatch trained weights"
+        evidence: "RoPE is generated analytically by rope_params() (eventweaver/backbones/part_latent/model.py), not a learned embedding table.
+                   Relaxing requires a larger max_latents as well, otherwise rope_apply goes out of range (BModel.forward_step refuses it)."
+      - id: "6 buckets are better than 4"
+        evidence: "[48,96,192,384] padding 21.9%, compute 1.43x;
+                   [48,96,144,192,288,384] padding 14.6%, compute 1.31x (close to the 12.4% of v1),
+                   only two more tensor shapes."
+    consequences:
+      - "total compute **1.306x** relative to v1 (by token count)."
+      - "max_latents of the part-latent model 49 -> 97, n_tokens 48 -> 96."
+      - "the VAE **need not be retrained**: the second item above supports using it directly on 384 frames."
+
+# ---------------------------------------------------------------- facts (measured)
+facts:
+  fps: {value: 30, note: "all 707,122 sequences at 30 fps, no resampling needed"}
+  n_frames: {min: 30, p25: 61, median: 109, p75: 205, p95: 459, max: 600}
+  divisible_by_4: 0.3765       # only 37.65% of the sequences have a frame count divisible by 4
+  divisible_by_12: 0.3004
+  encode_length_rule:
+    measured: "latent = floor(T/4)"
+    evidence: "T=49,50,51 -> 12 latents; T=52 -> 13. Measured on the upstream CausalEncoder"
+  decode_length_rule:
+    measured: "decoded_frames = 4 * latent"
+    evidence: "T=30 -> 7 latents -> 28 decoded frames, the last 2 frames are lost"
+
+# ---------------------------------------------------------------- constants
+constants:
+  DOWNSAMPLE: 4               # two stride-2 levels of the VAE
+  BLOCK: 3                    # num_frame_per_block of the transport
+  FRAME_QUANTUM: 12           # = DOWNSAMPLE * BLOCK; padded lengths within a batch must be multiples of it
+  W_MAX: 384                  # crop limit per sample (frames) = 12.8 s at 30 fps
+  W_MAX_rationale: >
+    384 frames = 96 latents. The only reason for 192 in v1 was "48 latents fit the default
+    max_length=49 of the upstream RoPE table without changing upstream" -- **implementation convenience**, not a modelling need, at the cost of
+    25.88% truncated frames and 25.95% of the samples with a text-motion mismatch (the caption describes the whole clip,
+    the window only part of it). RoPE is **generated analytically** by rope_params() without learnable parameters,
+    so raising max_latents to 97 suffices and no weights mismatch.
+    384 reduces mismatched samples to 9.32% and truncated frames to 5.70%, at 1.306x total compute.
+    Beyond that the gain drops quickly: 480 frames would rescue only 4 more percentage points for about 20% more compute.
+    Relaxing the length **requires** max_latents of the part-latent model (backbones/part_latent/configs/b0_shared_v1.json) >= T'+1 as well,
+    otherwise rope_apply goes out of range (BModel.forward_step fails closed, never silently).
+
+# ---------------------------------------------------------------- rules
+rule:
+  step_1_effective_length: |
+    n = true frame count of the sample
+    if n >= W_MAX:
+        train      -> random start, crop **exactly W_MAX frames**
+        val / test -> **deterministic** start 0, crop W_MAX frames
+        L = W_MAX
+    else:
+        L = floor(n / 4) * 4        # drop a tail shorter than 4 frames, at most 3 frames
+  step_2_convert: |
+    feat141(sample_id, start=crop_start, length=L)
+    **crop first, then convert; never convert first, then crop**.
+    y_floor is the cached whole-sequence value of the store, never recomputed from the crop window.
+  step_3_batch_pad: |
+    T_pad = ceil(max(L_i) / 12) * 12      # frames, multiple of 12
+    T'    = T_pad / 4                     # latents, automatically a multiple of 3
+    every sample is right-padded to T_pad; the padding takes part in no loss.
+  step_4_masks: |
+    valid_frames_i  = L_i                 # L_i is always a multiple of 4
+    valid_latents_i = L_i / 4             # exact division, **no partially valid latent exists**
+    the six part streams share the same L_i and T' (they come from one motion).
+  step_5_decode_trim: |
+    decoded = 4 * T' frames
+    each sample is trimmed back to L_i frames before any metric; frames beyond L_i are never scored.
+
+# ---------------------------------------------------------------- registered loss
+registered_loss:
+  what: "the floor rule drops the last frames (fewer than 4) of every sequence"
+  magnitude:
+    sequences_affected: 440861        # 62.35%
+    frames_lost: 880135               # 0.7826% of the 112,461,507 frames of the corpus
+    worst_case_per_sequence: 3
+  physical_check:                     # the check lands on an observable physical quantity
+    method: "Euclidean distance of root transl between start and end of the dropped segment, and its share of the trajectory arc length"
+    drop_1_frame: {median_disp_m: 0.0015, p95_disp_m: 0.0165, median_frac_of_path: 0.0039}
+    drop_2_frames: {median_disp_m: 0.0042, p95_disp_m: 0.0347, median_frac_of_path: 0.0085}
+    drop_3_frames: {median_disp_m: 0.0069, p95_disp_m: 0.0442, median_frac_of_path: 0.0133}
+    conclusion: "the median root displacement of the dropped tails is at the millimetre level, physically negligible"
+  why_not_the_lossless_alternative: >
+    Right-padding to a multiple of 12 with ceil would lose nothing, at 2.51% padding compute.
+    But padding by repeating the last frame would inject a "freeze" artefact into the tail of **62% of the sequences**,
+    and a generative model would learn "motions end in stillness" -- a **contamination of the content distribution**, worse than losing 0.78% of the frames.
+    Padding with 0 is worse still: an all-zero rot6d of the 141-D representation is not a valid rotation. Hence floor.
+  not_silent: >
+    What must not happen is a **silent** loss. This one is quantified, physically checked and registered,
+    and the checks assert "at most 3 frames dropped and L always a multiple of 4".
+
+# ---------------------------------------------------------------- batching
+batching:
+  strategy: discrete_length_buckets
+  batch_size: 64                      # fixed, independent of the bucket
+  T_PAD_GRID: [48, 96, 144, 192, 288, 384]   # frames; T_pad takes only these six values
+  assignment: "T_pad = min{ g in T_PAD_GRID : g >= L }"
+  drop_last: false                    # the last partial batch of each bucket is kept; a few smaller batches per epoch
+
+  grid_properties:
+    all_multiples_of_12: true         # 48/96/144/192/288/384 -> latent 12/24/36/48/72/96
+    latent_grid: [12, 24, 36, 48, 72, 96]
+    all_latents_multiple_of_3: true   # safe transport reshape
+    peak_latent: 96                   # **requires max_latents >= 97 in backbones/part_latent/configs/b0_shared_v1.json**
+    grid_choice_rationale: >
+      The first four buckets are those of v1 (no migration cost); only 288/384 are added at the end.
+      Three grids were compared:
+        [48,96,192,384]                     4 buckets, padding 21.9%, compute 1.43x (relative to v1)
+        [48,96,144,192,288,384] <- adopted   6 buckets, padding 14.6%, compute 1.31x
+        [48,96,144,192,240,288,336,384]     8 buckets, padding 12.1%, compute 1.27x
+      6 buckets balance "padding back at the v1 level" against "as few tensor shapes as possible";
+      8 buckets would save only 4% more compute for two more shapes.
+
+  measured_distribution:              # 567,448 training sequences, B=64 (recomputed for v2)
+    - {T_pad: 48,  samples: 67771,  frac: 0.119, batches: 1059, mean_true_len: 36.0}
+    - {T_pad: 96,  samples: 199523, frac: 0.352, batches: 3118, mean_true_len: 73.0}
+    - {T_pad: 144, samples: 89659,  frac: 0.158, batches: 1401, mean_true_len: 119.8}
+    - {T_pad: 192, samples: 64585,  frac: 0.114, batches: 1010, mean_true_len: 163.8}
+    - {T_pad: 288, samples: 50357,  frac: 0.089, batches: 787,  mean_true_len: 236.4}
+    - {T_pad: 384, samples: 95553,  frac: 0.168, batches: 1494, mean_true_len: 358.0}
+  measured_totals:
+    mean_T_pad: 174.3                 # v1: 133.5 => relative compute 1.306x
+    mean_T_prime: 43.6                # v1: 33.4
+    padding_frac: 0.146               # v1: 0.124
+    batches_per_epoch_at_B64: 8869
+    truncated_frames_frac: 0.0570     # v1: 0.2588
+    truncated_samples_frac: 0.0932    # v1: 0.2595
+
+  rationale: >
+    `T_pad` is set by the **longest sample in the batch**, so "mixing the buckets in fixed proportions in every batch" is equivalent to always computing at the maximum
+    -- constant memory but zero saving (measured relative compute 1.000, the same as without bucketing).
+    Continuous bucketing (sorting within a pool) has relative compute 0.628 but produces 14 different tensor shapes,
+    so the PyTorch caching allocator has to reallocate repeatedly.
+    Discrete buckets are the compromise: **(v1, 4 buckets) relative compute 0.695 (30.5% saved), only 4 tensor shapes**,
+    memory falls on known levels with the same peak as without bucketing, and the allocator can reuse blocks.
+
+  measured_comparison:                # fixed B=64, measured on the training set (recomputed for v2)
+    random_or_fixed_ratio_per_batch: {mean_T_pad: 384.0, n_shapes: 1,  relative_compute: 1.000}
+    continuous_bucketing:             {mean_T_pad: 152.3, n_shapes: 30, relative_compute: 0.397}
+    discrete_grid_CHOSEN:             {mean_T_pad: 174.3, n_shapes: 6,  relative_compute: 0.454}
+    note: >
+      the denominator of relative_compute is "every batch at W_MAX". It grows with W_MAX,
+      so the 0.454 of v2 and the 0.695 of v1 **are not directly comparable** -- across versions compare
+      measured_totals.mean_T_pad (133.5 -> 174.3, i.e. 1.306x).
+
+  shuffle_requirement: >
+    samples within a bucket are reshuffled every epoch; the batch sequences of the buckets are interleaved and shuffled as well,
+    never all short batches before the long ones (otherwise batch content would correlate with training progress).
+
+  safety_note: >
+    bucketing correlates sample lengths within a batch, and thereby content / domain.
+    It is **safe for the generators here** -- flow matching is a per-sample regression loss without in-batch negatives.
+    But it must **never be used for the evaluators**: they use InfoNCE, where the batch composition determines the negatives.
+    The two must not share a sampler.
+
+# ---------------------------------------------------------------- checks that must pass
+assertions:
+  - {id: L1, claim: "L is always a multiple of 4 (no partially valid latent)"}
+  - {id: L2, claim: "T_pad is always a multiple of 12 -> T' a multiple of 3 -> the transport reshape cannot fail"}
+  - {id: L3, claim: "L <= n (frames are never invented)"}
+  - {id: L4, claim: "n - L <= 3 when n < W_MAX"}
+  - {id: L5, claim: "L and T' are identical for the six part streams"}
+  - {id: L6, claim: "crop first, then convert: the first frame of any crop window has delta C = Rot6D(I) and v = 0"}
+  - {id: L7, claim: "val/test crops are deterministic (the same sample gives the same window twice)"}

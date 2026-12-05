@@ -1,0 +1,8 @@
+version: motionlab_framewise_v2
+constants:
+  DOWNSAMPLE: 1
+  BLOCK: 1
+  FRAME_QUANTUM: 1
+  W_MAX: 384
+batching:
+  T_PAD_GRID: [48, 96, 144, 192, 288, 384]

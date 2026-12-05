@@ -1,0 +1,64 @@
+{
+  "schema": "eventweaver.cmdm_baseline.v1",
+  "decision": "original CMDM DiT code unchanged + the frozen six-part VAE concatenated to 192 dimensions; original recipe, 100k steps; VAE posterior mean (as in the part-latent model)",
+  "upstream": {
+    "repo": "https://github.com/lycorp-jp/CMDM",
+    "commit": "7fac27ecd78365115db5c29937f20889c318d79d",
+    "factory": "dit",
+    "factory_constants_note": "dit(): latent_dim 512, ff_size 1024, 8 layers, 4 heads, clip_dim 768, cond_mask_prob 0.1, Flow (Causal_DiT.py:469-481); DiT defaults num_frame_per_block 3, is_causal True"
+  },
+  "model_kwargs": {
+    "input_dim": 192,
+    "cond_mode": "text",
+    "max_length": 97,
+    "chunk_size": 0,
+    "n_tokens": 197,
+    "sampling_timesteps": 50,
+    "uncertainty_scale": 2,
+    "scheduling_matrix_type": "pyramid",
+    "num_past_latents": 1
+  },
+  "model_kwargs_note": {
+    "input_dim": "6 parts x 32 dimensions concatenated (part-major, dimension-minor, part order = VAE PART_ORDER); original = VAE output width 64 (train_ae_dit.py:122)",
+    "max_length": "RoPE length; original default 49 (Causal_DiT.py:62, 196 frames at 20 fps); this representation at 30 fps has at most 384 frames = 96 latents, so 97 as in the part-latent model",
+    "chunk_size": "the original evaluation uses the default 0 = whole sequence in one pass (eval_ae_dit.yaml does not override it); other sampling parameters are the DiT construction defaults"
+  },
+  "latent": {"source": "mu", "num_parts": 6, "part_dim": 32},
+  "training": {
+    "batch_size": 64,
+    "lr": 0.0002,
+    "betas": [0.9, 0.99],
+    "weight_decay": 1e-05,
+    "warm_up_iter": 2000,
+    "milestones": [50000],
+    "lr_decay": 0.1,
+    "ema_decay": 0.9999,
+    "grad_clip": null,
+    "precision": "fp32",
+    "max_steps": 100000,
+    "eval_every": 2000,
+    "eval_fixed_noise_seed": 1234,
+    "selection": "lowest validation loss (best of raw and EMA each stored; the lower one is used)"
+  },
+  "training_source": {
+    "optimizer": "train_ae_dit.py:149-151 AdamW(model.parameters(), betas=(0.9,0.99), lr=cfg.lr, weight_decay=1e-5)",
+    "scheduler": "train_ae_dit.py:152-154 MultiStepLR(milestones=cfg.milestones, gamma=cfg.lr_decay); stepped every iteration (:247)",
+    "warmup": "train_ae_dit.py:193-194 update_lr_warm_up while it < warm_up_iter (utils/train_utils.py:75-79)",
+    "ema": "train_ae_dit.py:250 update_ema(model, ema_model, 0.9999) (utils/train_utils.py:44-47)",
+    "grad_clip": "none (train_ae_dit.py does not clip)",
+    "precision": "no autocast (train_ae_dit.py runs in fp32 throughout)",
+    "config": "conf/train_ae_dit.yaml: batch_size 64, lr 2e-4, warm_up_iter 2000, milestones [50000], lr_decay 0.1, accum 1"
+  },
+  "deviations_from_upstream": [
+    "motion encoder: the frozen six-part VAE of the part-latent model (concatenated to 192 dimensions) instead of the original whole-body MAC-VAE",
+    "VAE latents are the posterior mean; the original encode() samples with reparameterisation every time",
+    "data: the frozen long-sequence FullSeq split (one row per caption, no random cropping, 30 fps, 4-384 frames), batches formed by the frozen length-contract buckets; the original uses HumanML3D at 20 fps, random crops to <= 192 frames, one random caption per motion and fully random batches",
+    "text: the frozen DistilBERT token cache of the part-latent model (truncated to 64 tokens), fed to the clip_model of the original DiT instance; the original encodes online every step without truncation",
+    "the original 'skip the batch when loss > 10' (train_ae_dit.py:224-241) is not inherited, only counted; non-finite values abort",
+    "budget 100k steps (as the other baselines); the original trains 500 epochs",
+    "model selection: full val with fixed noise every 2000 steps, lowest raw / EMA each stored; the original stores only latest.tar every epoch"
+  ],
+  "unit": "fullseq",
+  "n_train": 52327,
+  "n_val": 6146
+}

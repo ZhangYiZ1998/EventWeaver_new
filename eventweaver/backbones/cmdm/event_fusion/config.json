@@ -1,0 +1,20 @@
+{
+  "schema": "eventweaver.d1.cmdm_event_fusion.v1",
+  "decision": "Event input fusion of the part-latent +EventWeaver model attached unchanged to CMDM (as to MotionLab), one model trained and compared with its caption-only baseline: six 768-D part blocks concatenated part-major, parts without an event are 0, no annotation flag; the caption-only reference is the trained CMDM best_ema@100k (not retrained); comparison = paired CI of (X+EventWeaver - X); event encoding unchanged",
+  "base_component": "generator/cmdm",
+  "event_component": "generator/b0_event_fusion",
+  "event_dim": 768,
+  "fusion_hidden": 512,
+  "event_text": "as in the part-latent model: mean of the frozen DistilBERT token embeddings of local_text (eventweaver/backbones/part_latent/event_fusion/data.py)",
+  "time": "as in the part-latent model: eventweaver/fusion/conditions.py compile_conditions, events on the same part averaged per frame, then averaged over every 4 frames onto the VAE latent grid (the CMDM input grid)",
+  "part_layout": "part-major, dimension-minor concatenation [rot|spin|lhand|rhand|lleg|rleg] x 768 = 4608, the part order of the CMDM motion pack (eventweaver/latent/part_split.py)",
+  "unknown": "parts / time steps without an event are 0; no annotation flag is input",
+  "insert": "replaces the original x_embedder: MLP(cat(Linear192->512(x), event4608)) -> 512, fused once before the first layer, no residual",
+  "initialization": "original DiT construction and initialisation unchanged; fusion MLP xavier_uniform + zero bias (as in the part-latent model); trained from scratch",
+  "cfg_drop": "caption and events share one per-sample draw (the original mask_cond bernoulli) and are dropped together",
+  "generation_uncond": "events are zeroed together with the caption (the second half of the original doubled batch)",
+  "condition_origin": "Oracle/GT-derived Condition",
+  "training": "identical, field by field, to training of the CMDM baseline config.json (read from that file, not repeated here)",
+  "lora": false,
+  "teacher_loss": false
+}
