@@ -8,7 +8,7 @@ repository ships **text-free annotations** and the scripts that rebuild everythi
 | HumanML3D (official preprocessing output and `texts/`) | `datasets/HumanML3D/` |
 | SMPL neutral body model ([smpl.is.tue.mpg.de](https://smpl.is.tue.mpg.de)) | `datasets/smpl/smpl/SMPL_NEUTRAL.pkl` (`EVENTWEAVER_SMPL_DIR`, or the file itself via `EVENTWEAVER_SMPL_MODEL`) |
 | A checkout of [EventGeter](https://github.com/ZhangYiZ1998/EventGeter) (parser, Judge, extraction) | `third_party_src/EventGeter` (`EVENTWEAVER_EVENTGETER_ROOT`) |
-| The released annotation package (distributed with the checkpoints) | anywhere; passed to `scripts/prepare_data.py --annotations` |
+| The released annotation package ([`eventweaver_annotations_v1.tar.gz`](https://github.com/ZhangYiZ1998/EventWeaver_new/releases/download/v1.0/eventweaver_annotations_v1.tar.gz) of the `v1.0` release, 12,722,428 bytes, sha256 `eba95ba575427c3dd7277f398b7c0859428fea94e690e696be7e11a6dbe343a6`; unpacks to `annotations_v1/`) | anywhere; passed to `scripts/prepare_data.py --annotations` |
 
 | Built here | Default location (environment variable) |
 |---|---|

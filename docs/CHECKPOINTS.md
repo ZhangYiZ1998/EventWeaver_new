@@ -1,7 +1,20 @@
 # Checkpoints and statistics
 
-The weights are distributed separately from this repository. Place every file under
-`$EVENTWEAVER_CHECKPOINTS` (default: `checkpoints/` in the repository root), keeping the group directory shown below:
+The weights are attached to the `v1.0` releases of this repository and of EventGeter (the Judge). Each archive holds
+one group directory; unpack all of them into `$EVENTWEAVER_CHECKPOINTS` (default: `checkpoints/` in the repository
+root):
+
+| Archive | Bytes | sha256 | Contents |
+|---|---:|---|---|
+| [`eventgeter_extraction_v1.tar`](https://github.com/ZhangYiZ1998/EventGeter/releases/download/v1.0/eventgeter_extraction_v1.tar) | 644,720,640 | `d48bc3ae015b6fbf77b19002735bd54857632140eeff315d819303c4ced1afaf` | `extraction/` (Judge, from the EventGeter release) |
+| [`eventweaver_generators_v1.tar`](https://github.com/ZhangYiZ1998/EventWeaver_new/releases/download/v1.0/eventweaver_generators_v1.tar) | 1,515,499,520 | `cc122b1e4f3c53b574223ebab790456b31ef0f18d569691e99b256034652e511` | `generators/` |
+| [`eventweaver_planner_v1.tar`](https://github.com/ZhangYiZ1998/EventWeaver_new/releases/download/v1.0/eventweaver_planner_v1.tar) | 10,424,320 | `e1b729970b4fc1e0a0645c5d73bdc40714f2edfebb10283840daccd4bcc27396` | `planner/` |
+| [`eventweaver_evaluators_v1.tar`](https://github.com/ZhangYiZ1998/EventWeaver_new/releases/download/v1.0/eventweaver_evaluators_v1.tar) | 579,440,640 | `2b55831ffcb87976e2508125e279a27ca6cb75e3a6fc7479747f3a4b2e066c2e` | `evaluators/` |
+
+    mkdir -p checkpoints && for f in eventgeter_extraction_v1.tar eventweaver_{generators,planner,evaluators}_v1.tar; do
+        tar -xf "$f" -C checkpoints; done
+
+The resulting layout:
 
 ```
 checkpoints/
