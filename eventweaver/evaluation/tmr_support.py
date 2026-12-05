@@ -71,7 +71,7 @@ def build_model():
 
 def load_model(ckpt: Path):
     m = build_model()
-    sd = torch.load(ckpt, map_location="cpu")
+    sd = torch.load(ckpt, map_location="cpu", weights_only=False)
     sd = sd.get("state_dict", sd)
     missing, unexpected = m.load_state_dict(sd, strict=False)
     m.eval()

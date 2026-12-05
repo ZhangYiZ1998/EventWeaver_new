@@ -331,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.resume is not None:
         # the crux of segmented training: all six pieces of state are needed; missing one means "looks resumed, actually restarted".
-        ck = torch.load(args.resume, map_location="cpu")
+        ck = torch.load(args.resume, map_location="cpu", weights_only=False)
         # the normalisation must match the checkpoint, otherwise data in new units continue a model in old units --
         # training runs and the loss decreases, but the model is broken. Fail closed.
         want = ck.get("feat_norm_sha256", "__absent__")

@@ -45,8 +45,8 @@ class Normalizer:
             self.load()
 
     def load(self):
-        self.mean = torch.load(self.mean_path)
-        self.std = torch.load(self.std_path)
+        self.mean = torch.load(self.mean_path, weights_only=False)
+        self.std = torch.load(self.std_path, weights_only=False)
 
     def save(self, mean, std):
         os.makedirs(self.base_dir, exist_ok=True)

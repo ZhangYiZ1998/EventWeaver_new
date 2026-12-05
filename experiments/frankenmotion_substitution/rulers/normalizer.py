@@ -29,13 +29,13 @@ def main():
     a = ap.parse_args()
     src, out = a.shared_norm / 'motion_stats', a.out
     assert not out.exists(), f'{out} exists; not overwritten'
-    mean, std = torch.load(src / 'mean.pt')[:141].clone(), torch.load(src / 'std.pt')[:141].clone()
+    mean, std = torch.load(src / 'mean.pt', weights_only=False)[:141].clone(), torch.load(src / 'std.pt', weights_only=False)[:141].clone()
     const = std < 1e-6
     zero = [int(i) for i in torch.nonzero(const).flatten()]
     assert float(std[~const].min()) > 1e-3, float(std[~const].min())
     std[const] = 1.0
     ref = ewpaths.asset_dir('evaluators') / 'tmr_normalizer'
-    rstd = torch.load(ref / 'std.pt')
+    rstd = torch.load(ref / 'std.pt', weights_only=False)
     ref_one = [int(i) for i in torch.nonzero(rstd == 1.0).flatten()]
     assert zero == ref_one, (zero, ref_one)
     assert torch.isfinite(mean).all() and (std > 0).all()

@@ -276,7 +276,7 @@ class DiscreteBucketBatchSampler(Sampler[list[int]]):
         drop_last: bool = False,
         seed: int = 0,
     ) -> None:
-        super().__init__(None)
+        super().__init__()   # Sampler(data_source) was removed after torch 2.2; it was unused before that
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
         self.contract = contract
@@ -426,7 +426,7 @@ class DistributedBucketBatchSampler(Sampler[list[int]]):
         shuffle: bool = True,
         seed: int = 0,
     ) -> None:
-        super().__init__(None)
+        super().__init__()   # Sampler(data_source) was removed after torch 2.2; it was unused before that
         if num_replicas <= 0:
             raise ValueError(f"num_replicas must be positive, got {num_replicas}")
         if not 0 <= rank < num_replicas:
